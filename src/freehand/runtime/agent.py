@@ -807,6 +807,7 @@ class Agent:
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
+        self._reasoning = _providers.ReasoningEvents()
         self._compacting = False
         self._summary_key = ""
         self._summary_request: Any = None
@@ -953,6 +954,12 @@ class Agent:
         self._check_cancel()
         if self._compacting:
             return
+        if kind == "response.created":      # not once per call: a steered call is a chain of responses
+            self._reasoning = _providers.ReasoningEvents()
+        for event, fields in self._reasoning.translate(kind, data):
+            self._stream_event(event, fields)
+
+    def _stream_event(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "response.reasoning_summary_text.delta":
             self._summary += str(data.get("delta") or "")
         elif kind == "response.reasoning_summary_part.done" and self._summary:
@@ -1291,6 +1298,7 @@ class Agent:
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
+        self._reasoning = _providers.ReasoningEvents()
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"

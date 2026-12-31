@@ -125,6 +125,78 @@ class _ResponseItems:
         return final
 
 
+class ReasoningEvents:
+    """One response's thinking as reasoning summary events, the only spelling the displays and the journal read.
+    A gateway may stream it as raw reasoning instead, as both (the first to send text is used, so nothing shows
+    twice), only in the done events, or only in the finished reasoning item."""
+
+    ADDED, DELTA, DONE = (f"response.reasoning_summary_{name}" for name in ("part.added", "text.delta", "part.done"))
+
+    def __init__(self) -> None:
+        self.channel: str | None = None     # "raw" or "summary", once it has sent text
+        self.deltas = False
+        self.from_item = False
+        self.finished: set[Any] = set()     # output indexes of finished items, which a gateway may replay
+        self.open = False                   # a part has text and was not ended yet
+
+    def translate(self, kind: str, data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        if kind == "response.output_item.done":
+            index = data.get("output_index")
+            replayed = index is not None and index in self.finished
+            self.finished.add(index)
+            return self._finish([] if replayed else [data.get("item")]) + [(kind, data)]
+        if kind in ("response.completed", "response.incomplete"):
+            output = (data.get("response") or {}).get("output") or []
+            return self._finish([] if self.from_item else output) + [(kind, data)]
+        raw = kind.startswith("response.reasoning_text.")
+        if not raw and not kind.startswith("response.reasoning_summary_"):
+            return [(kind, data)]
+        channel = "raw" if raw else "summary"
+        if self.channel not in (None, channel):
+            return []
+        text = None
+        if kind.endswith("_text.delta"):
+            text = data.get("delta")
+            self.deltas = self.deltas or bool(text)
+        elif kind.endswith("_text.done") and not self.deltas:
+            text = data.get("text")
+        out: list[tuple[str, dict[str, Any]]] = []
+        if text:
+            self.channel = channel
+            if raw and not self.open:
+                out.append((self.ADDED, {}))
+            self.open = True
+            out.append((self.DELTA, {**data, "type": self.DELTA, "delta": text}))
+        if raw:
+            return out + (self._close() if kind.endswith(".done") else [])
+        if kind == self.DONE:
+            self.open = False
+        return out if kind == self.DELTA and text else out + [(kind, data)]
+
+    def _close(self) -> list[tuple[str, dict[str, Any]]]:
+        was_open, self.open = self.open, False
+        return [(self.DONE, {})] if was_open else []
+
+    def _finish(self, items: list[Any]) -> list[tuple[str, dict[str, Any]]]:
+        out = self._close()
+        if self.channel is None:
+            for text in (t for item in items for t in self._item_texts(item)):
+                self.from_item = True
+                out += [(self.ADDED, {}), (self.DELTA, {"delta": text}), (self.DONE, {})]
+        return out
+
+    @staticmethod
+    def _item_texts(item: Any) -> list[str]:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            return []
+        for key in ("summary", "content"):
+            parts = item.get(key) if isinstance(item.get(key), list) else []
+            texts = [p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"]]
+            if texts:
+                return texts
+        return []
+
+
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
@@ -889,6 +961,18 @@ def _merge_stream_list(acc: list[dict[str, Any]], incoming: Any) -> None:
             acc.append(dict(item))
 
 
+def _chat_reasoning(message: dict[str, Any]) -> Any:
+    """The plain reasoning text of a chat message or delta, under whichever name the service gives it."""
+    return message.get("reasoning_content") or message.get("reasoning") or message.get("reasoning_text")
+
+
+def _details_text(details: Any) -> str:
+    """The readable part of OpenRouter-style `reasoning_details` (encrypted entries have none)."""
+    entries = [d for d in details if isinstance(d, dict)] if isinstance(details, list) else []
+    texts = (d.get("text") or d.get("summary") for d in entries)
+    return "".join(t for t in texts if isinstance(t, str))
+
+
 def _chat_used_call_ids(agent: Any) -> set[str]:
     """Tool-call IDs already in the transcript, so synthetic fallback IDs never collide across turns."""
     return {
@@ -1242,8 +1326,8 @@ class Chat:
         out: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
         if msg.get("tool_calls"):
             out["tool_calls"] = _fill_chat_call_ids(msg["tool_calls"], used_ids)
-        if msg.get("reasoning_content") or msg.get("reasoning"):
-            out["reasoning_content"] = msg.get("reasoning_content") or msg.get("reasoning")
+        if _chat_reasoning(msg):
+            out["reasoning_content"] = _chat_reasoning(msg)
         if msg.get("reasoning_details"):
             out["reasoning_details"] = msg["reasoning_details"]
         return {"output": out, "usage": self.usage(data.get("usage") or {}), "model": data.get("model"),
@@ -1281,7 +1365,7 @@ class Chat:
         calls = _ChatCallAssembler()
         usage: dict[str, Any] = {}
         done = False
-        started_reasoning = False
+        shown: str | None = None           # which field the displayed thinking comes from; services often send both
         refused = False
         for _event, data in iter_sse(lines):
             if data.strip() == "[DONE]":
@@ -1302,14 +1386,15 @@ class Chat:
                 refused = refused or bool(delta.get("refusal"))
                 if delta.get("reasoning_details"):
                     _merge_stream_list(reasoning_details, delta["reasoning_details"])
-                if delta.get("reasoning_content") or delta.get("reasoning"):
-                    piece = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(piece, str):
-                        if not started_reasoning:
-                            started_reasoning = True
+                piece = _chat_reasoning(delta)
+                piece = piece if isinstance(piece, str) else ""
+                reasoning += piece
+                for field, text in (("plain", piece), ("details", _details_text(delta.get("reasoning_details")))):
+                    if text and shown in (None, field):
+                        if shown is None:
+                            shown = field
                             agent._on_stream("response.reasoning_summary_part.added", {})
-                        reasoning += piece
-                        agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
+                        agent._on_stream("response.reasoning_summary_text.delta", {"delta": text})
                 if delta.get("content"):
                     content += delta["content"]
                     agent._on_stream("response.output_text.delta", {"delta": delta["content"]})
@@ -1318,7 +1403,7 @@ class Chat:
                 finish = choice.get("finish_reason") or finish
         if not done and finish is None:
             raise StreamInterrupted("the stream ended before its final chunk")
-        if started_reasoning:
+        if shown:
             agent._on_stream("response.reasoning_summary_part.done", {})
         agent._on_stream("response.output_item.done", {})
         agent._on_stream("response.completed", {})
