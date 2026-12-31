@@ -25,8 +25,9 @@ def item(**fields):
     return {"type": "reasoning", **fields}
 
 
-def item_done(**fields):
-    return {"type": "response.output_item.done", "item": item(**fields)}
+def item_done(output_index=None, **fields):
+    index = {} if output_index is None else {"output_index": output_index}
+    return {"type": "response.output_item.done", "item": item(**fields), **index}
 
 
 def sse(events):
@@ -34,13 +35,20 @@ def sse(events):
 
 
 @pytest.fixture()
-def run(tmp_path, monkeypatch):
+def seen():
+    """The names of the stream events that reached the displays."""
+    return []
+
+
+@pytest.fixture()
+def run(tmp_path, monkeypatch, seen):
     """Send one model call through the provider's parser: (`--json` thinking text, journaled thoughts, reply)."""
     mod = load_runtime(make_session(tmp_path, "https://example.invalid/v1", auth="none"))
     agent = mod.Agent(tmp_path / "session")
     agent.start()
     agent.log_to_stderr = False
     agent.journal("user", text="hi")
+    agent.stream_listener = lambda kind, data: seen.append(kind)
 
     def call(parse):
         out = io.StringIO()
@@ -133,8 +141,93 @@ def test_an_item_without_deltas_does_not_hide_a_later_one_that_streams(responses
 
 
 def test_a_replayed_item_is_shown_once(responses):
-    done = {**item_done(summary=[{"text": "one"}]), "output_index": 0}
+    done = item_done(output_index=0, summary=[{"text": "one"}])
     assert responses(CREATED, done, done, COMPLETED) == ("one", ["one"])
+
+
+def test_an_item_that_only_arrives_finished_is_shown_after_one_that_streamed(responses):
+    assert responses(CREATED, raw("delta", delta="one", output_index=0), raw("done", text="one", output_index=0),
+                     item_done(output_index=0, content=[{"text": "one"}]),
+                     item_done(output_index=2, content=[{"text": "two"}]), COMPLETED) == ("onetwo", ["one", "two"])
+
+
+@pytest.mark.parametrize("events", [
+    [raw("delta", delta="one", item_id="rs_1"), raw("done", text="one", item_id="rs_1"),
+     raw("done", text="two", item_id="rs_2")],
+    [raw("delta", delta="one", output_index=0, content_index=0), raw("done", text="two", output_index=0,
+                                                                   content_index=1)],
+    [summary("text.delta", delta="one", summary_index=0), summary("text.done", text="one", summary_index=0),
+     summary("part.done", summary_index=0), summary("part.added", summary_index=1),
+     summary("text.done", text="two", summary_index=1), summary("part.done", summary_index=1)],
+    [summary("text.delta", delta="one"), summary("text.done", text="one"), summary("text.done", text="two")],
+])
+def test_a_part_that_only_arrives_finished_is_shown_after_one_that_streamed(responses, events):
+    assert responses(CREATED, *events, item_done(), COMPLETED) == ("onetwo", ["one", "two"])
+
+
+def test_interleaved_parts_do_not_repeat_their_done_text(responses):
+    parts = [{"output_index": 0, "content_index": i} for i in (0, 1)]
+    shown, _ = responses(CREATED, raw("delta", delta="one", **parts[0]), raw("delta", delta="two", **parts[1]),
+                         raw("done", text="one", **parts[0]), raw("done", text="two", **parts[1]),
+                         item_done(output_index=0, content=[{"text": "one"}, {"text": "two"}]), COMPLETED)
+    assert shown == "onetwo"
+
+
+@pytest.mark.parametrize("first,replay", [({"output_index": 0}, {}), ({}, {"output_index": 0})])
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_replay_that_changes_whether_it_has_an_index_is_shown_once(responses, first, replay, streamed):
+    events = [raw("delta", delta="one", **first), raw("done", text="one", **first)] if streamed else []
+    fields = {"content": [{"text": "one"}]}
+    assert responses(CREATED, *events, item_done(**first, **fields), item_done(**replay, **fields),
+                     COMPLETED) == ("one", ["one"])
+
+
+@pytest.mark.parametrize("last", ["response.completed", "response.incomplete"])
+def test_a_chained_response_without_a_created_event_starts_over(responses, last):
+    assert responses(CREATED, item_done(output_index=0, summary=[{"text": "one"}]),
+                     {"type": last, "response": {"output": []}},
+                     item_done(output_index=0, summary=[{"text": "two"}]), COMPLETED) == ("onetwo", ["one", "two"])
+
+
+@pytest.mark.parametrize("with_index", [True, False])
+def test_the_final_output_adds_only_the_items_not_shown_yet(responses, with_index):
+    index = {"output_index": 0} if with_index else {}
+    one, two = item(summary=[{"text": "one"}]), item(summary=[{"text": "two"}])
+    assert responses(CREATED, item_done(**index, summary=one["summary"]),
+                     {"type": "response.completed", "response": {"output": [one, two]}}) == ("onetwo", ["one", "two"])
+
+
+@pytest.mark.parametrize("index", [[], {}, [0]])
+def test_an_unusable_output_index_without_an_item_is_ignored(responses, index):
+    assert responses(CREATED, {"type": "response.output_item.done", "output_index": index}, raw("delta", delta="a"),
+                     COMPLETED) == ("a", ["a"])
+
+
+def test_a_final_response_of_the_wrong_type_fails_as_it_does_without_a_listener(run):
+    def parse(providers, agent):
+        events = [CREATED, {"type": "response.completed", "response": "nope"}]
+        with pytest.raises(ValueError) as plain:
+            providers.read_stream(sse(events))
+        with pytest.raises(type(plain.value)):
+            providers.read_stream(sse(events), agent._on_stream)
+        return {"output": []}
+    run(parse)
+
+
+@pytest.mark.parametrize("text", [{"a": 1}, ["a"], 5])
+def test_reasoning_text_of_the_wrong_type_is_ignored(responses, text):
+    assert responses(CREATED, raw("delta", delta=text), raw("done", text=text), summary("text.delta", delta="ok"),
+                     COMPLETED) == ("ok", ["ok"])
+
+
+@pytest.mark.parametrize("events", [
+    [summary("part.added"), raw("delta", delta="one"), raw("done", text="one")],
+    [summary("part.added"), summary("part.added"), summary("text.delta", delta="one"), summary("part.done")],
+])
+def test_a_part_is_started_once(responses, seen, events):
+    assert responses(CREATED, *events, item_done(), COMPLETED) == ("one", ["one"])
+    assert seen.count("response.reasoning_summary_part.added") == 1
+    assert seen.count("response.reasoning_summary_part.done") == 1
 
 
 def test_encrypted_reasoning_shows_nothing(responses):
@@ -167,7 +260,28 @@ def test_chat_stream_does_not_double_text_sent_in_both_fields(chat, deltas):
     assert (shown, journal, reply["reasoning_content"]) == ("a", ["a"], "a")
 
 
-def test_chat_json_reply_keeps_reasoning_text():
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content", "reasoning_text"])
+def test_chat_stream_shows_plain_reasoning_that_follows_other_details(chat, field):
+    details = {"reasoning_details": [{"index": 0, "type": "reasoning.summary", "summary": "short"}]}
+    shown, journal, reply = chat(details, {field: "long "}, {field: "raw"})
+    assert (shown, journal) == ("shortlong raw", ["short", "long raw"])
+    assert reply["reasoning_content"] == "long raw"
+
+
+def test_chat_stream_does_not_double_plain_text_that_lags_behind_details(chat):
+    def details(text):
+        return {"reasoning_details": [{"index": 0, "type": "reasoning.text", "text": text}]}
+    shown, journal, reply = chat(details("a"), {"reasoning": "a"}, details("b"), {"reasoning": "bc"}, details("c"))
+    assert (shown, journal, reply["reasoning_content"]) == ("abc", ["abc"], "abc")
+
+
+def test_chat_stream_skips_reasoning_that_is_not_text(chat):
+    shown, journal, reply = chat({"reasoning_text": {"a": 1}}, {"reasoning_content": 5})
+    assert (shown, journal) == ("", []) and "reasoning_content" not in reply
+
+
+@pytest.mark.parametrize("value,kept", [("thought", "thought"), ({"a": 1}, None)])
+def test_chat_json_reply_keeps_reasoning_text(value, kept):
     from freehand.runtime import providers
-    reply = {"choices": [{"message": {"content": "ok", "reasoning_text": "thought"}, "finish_reason": "stop"}]}
-    assert providers.Chat().from_json(reply)["output"]["reasoning_content"] == "thought"
+    reply = {"choices": [{"message": {"content": "ok", "reasoning_text": value}, "finish_reason": "stop"}]}
+    assert providers.Chat().from_json(reply)["output"].get("reasoning_content") == kept
